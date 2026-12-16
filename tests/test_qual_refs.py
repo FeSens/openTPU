@@ -81,6 +81,18 @@ def test_parse_run():
         refs.parse_run("lfm2:int8:-:long,xl")
 
 
+def test_chat_template_uses_reference_date():
+    tf = pytest.importorskip("transformers")
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    vocab = {"[UNK]": 0, refs.DATE.isoformat(): 1, "hello": 2}
+    raw = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    raw.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = tf.PreTrainedTokenizerFast(tokenizer_object=raw, unk_token="[UNK]",
+                                     chat_template="{{ strftime_now('%Y-%m-%d') }} {{ messages[0].content }}")
+    assert refs._chat(tok, "hello") == [1, 2]
+
+
 def test_the_xl_prompt_ends_in_its_bucket():
     """The xl prompt (XL_TOKENS at most) reaches bucket XL_BUCKET (Phi-4-mini's 12-row looped
     tiles from bucket 6, docs/tiled_prefill.md 13) and NTOK tokens' decode stays in it, within
@@ -179,7 +191,7 @@ class FakeEngine:
         self.resident = resident and self.engaged
         self.can_generate = self.resident
         self.stats, self.pos = [], 0
-        self.backend = SimpleNamespace(close=lambda: None)
+        self.backend = SimpleNamespace(close=lambda: None, info={"core_khz": 125_000})
 
     def _at(self, tok):
         lg = _logits(self.pos, tok)
@@ -250,8 +262,9 @@ def test_the_card_check_compares_every_logits_vector(fake, capsys):
     refs.one("cfg", "m", "int8", "-", 32)
     capsys.readouterr()
     assert refs.card(cfg, "m", "int8", "-", 32, resident=True) == 0
-    assert "[PASS] model m int8/- resident: 32 tokens and the logits of all 32 bit-exact" \
-        in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "[PASS] model m int8/- resident: 32 tokens and the logits of all 32 bit-exact" in out
+    assert "31000000 device cycles at 125000 kHz, 125.00 device tokens/s" in out
     FakeEngine.off = {30: 1}                    # one ulp of one logit: the tokens stay
     assert refs.card(cfg, "m", "int8", "-", 32, resident=False) == 1
     out = capsys.readouterr().out
@@ -260,6 +273,31 @@ def test_the_card_check_compares_every_logits_vector(fake, capsys):
     assert refs.card(cfg, "m", "int8", "-", 32, resident=True, loop=True) == 1
     assert "[FAIL] model m int8/- resident card loop: token 0's logits differ" in \
         capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("steps", "minimum", "result"), [(8, 125.0, 0), (8, 125.0001, 1), (1, 1.0, 1)])
+def test_card_decode_target_uses_unrounded_rate_after_prefill(fake, steps, minimum, result):
+    _, cfg = fake
+    refs.one("cfg", "m", "int8", "-", steps)
+    assert refs.card(cfg, "m", "int8", "-", steps, resident=True,
+                     min_decode_tok_s=minimum) == result
+
+
+def test_card_timing_with_token_by_token_prefill(fake, capsys, monkeypatch):
+    def prefill(self, ids, chunk):
+        assert chunk == 1
+        self.pos = len(ids)
+        self.stats.extend({"cycles": 3e6} for _ in ids)
+        return self._at(ids[-1])
+
+    monkeypatch.setattr(refs, "token_by_token", lambda eng: True)
+    monkeypatch.setattr(FakeEngine, "prefill", prefill)
+    _, cfg = fake
+    assert refs.one("cfg", "m", "int8", "-", 8) == 0
+    assert refs.card(cfg, "m", "int8", "-", 8, resident=True) == 0
+    out = capsys.readouterr().out
+    assert "21 tokens in 21 runs, 3.00 Mcycles/token; 7 one-token runs" in out
+    assert "21 .. 27, 1.00 Mcycles/token" in out
 
 
 def test_a_check_that_does_not_test_what_it_says_fails(fake, capsys, monkeypatch):

@@ -157,6 +157,12 @@ def finite(v: np.ndarray, name: str) -> np.ndarray:
 VISION = ("model.visual.", "model.vision_tower.", "model.merger.")
 
 
+def _weight_part(handle, key, index, name):
+    """Convert one entry of a safetensors array (one expert of a fused projection)."""
+    import torch
+    return finite(handle.get_slice(key)[index].to(torch.float32).numpy(), f"{name}[{index}]")
+
+
 class Weights(Mapping):
     """The tensors of a HF safetensors checkpoint, read and converted to fp32 numpy arrays
     when first used (load_weights): a multi-billion-parameter model is never all in memory in
@@ -221,6 +227,13 @@ class Weights(Mapping):
         else:
             self._big = (name, v)
         return v
+
+    def part(self, name, i):
+        """Read an expert without converting every other expert in its layer."""
+        h, k, rows = self._where[name]
+        if rows is not None or name in self._small or (self._big is not None and self._big[0] == name):
+            return self[name][i]
+        return _weight_part(h, k, i, name)
 
     def __iter__(self):
         return iter(self._where)
@@ -296,9 +309,8 @@ class LazyWeights(dict):
     def part(self, k, i):
         """Tensor k's i-th entry along its first axis (one expert of a fused expert tensor),
         read alone."""
-        import torch
         h, name = self._open(k)
-        return finite(h.get_slice(name)[i].to(torch.float32).numpy(), f"{k}[{i}]")
+        return _weight_part(h, name, i, k)
 
     def release(self) -> None:
         """Close the files (safe_open maps each whole: the pages a read touched stay mapped,

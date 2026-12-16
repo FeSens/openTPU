@@ -43,6 +43,7 @@ import functools
 import glob
 import mmap
 import os
+import re
 import struct
 import sys
 import threading
@@ -352,6 +353,7 @@ class XdmaTransport:
     ecc = True                  # the card's DRAM needs Board.scrub after configuration
     threaded = True             # Board may run the DMA calls in a worker thread (Board.write/read)
     streams = True              # DMA while the accelerator runs (BoardBackend streamed logits)
+    dma_chunk = DMA_CHUNK       # maximum bytes in one driver read or write
     run_h2c = RUN_H2C           # Board.write's bytes per call and channel during a run
     # BoardBackend.host's sleep between polls that found nothing: none, the hook's read of the
     # card (a DMA call, ~30 us) paces the loop, so the card's request is seen ~45 us after its
@@ -411,7 +413,7 @@ class XdmaTransport:
     def _stage(self, n: int, card: int) -> np.ndarray:
         """A slice of the persistent staging buffer, placed for `card` (see DMA_PLACE)."""
         if getattr(self, "_stage_buf", None) is None:
-            self._stage_buf = np.frombuffer(mmap.mmap(-1, DMA_CHUNK + 8192), np.uint8)
+            self._stage_buf = np.frombuffer(mmap.mmap(-1, self.dma_chunk + 8192), np.uint8)
         p = (card + DMA_PLACE) % 4096
         return self._stage_buf[p:p + n]
 
@@ -434,7 +436,7 @@ class XdmaTransport:
             a, off = buf, o0
         base, pos = self.bases[ch] + off, 0
         while pos < len(a):
-            k = min(DMA_CHUNK, len(a) - pos)
+            k = min(self.dma_chunk, len(a) - pos)
             src = a[pos:pos + k]
             with self._dma:                         # never during a card->host call
                 if not _write_ok(_addr(src), base + pos):   # bounce: 0.77 -> 1.7 GB/s
@@ -459,7 +461,7 @@ class XdmaTransport:
         direct = n < 64 << 10 or _read_ok(_addr(buf), base)
         pos = 0
         while pos < n:
-            want = min(DMA_CHUNK, n - pos)
+            want = min(self.dma_chunk, n - pos)
             with self._dma:                         # never during a host->card call
                 if direct:
                     k = _readinto(self.c2h, mv[pos:pos + want], base + pos)
@@ -518,6 +520,55 @@ class XdmaTransport:
                 self.poll_exact = False
 
 
+def pci_device_path(dev: str) -> Path:
+    """PCI sysfs directory for a board transport."""
+    if dev.startswith("qdma:"):
+        bdf = dev.removeprefix("qdma:")
+        if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.1", bdf):
+            raise ValueError(f"expected a QDMA user PF such as qdma:0000:41:00.1, got {dev}")
+        return Path("/sys/bus/pci/devices") / bdf
+    return Path("/sys/class/xdma") / (Path(dev).name + "_user") / "device"
+
+
+class QdmaTransport(XdmaTransport):
+    """AMR PF1 BAR2 for control, bidirectional MM queue zero for HBM."""
+    ecc = False
+    want_target = "v80"
+    # The PF driver kmallocs a single scatterlist for all the user pages in a
+    # call. Keep it within one 4 KiB allocation, including an unaligned page.
+    dma_chunk = 256 << 10
+
+    def __init__(self, dev: str, dma: bool = True):
+        from opentpu.target import load
+        pl = load("v80").platform
+        pci = pci_device_path(dev)
+        if (pci / "vendor").read_text().strip() != "0x10ee" or (
+                pci / "device").read_text().strip() != "0x50b5":
+            raise OSError(f"{pci.name} is not the Alveo V80 AMR user PF")
+        self.dev = dev
+        self.devname = dev
+        self.mem_base = pl["hbm_base"]
+        self.bases = tuple(self.mem_base + i * pl["channel_bytes"]
+                           for i in range(pl["channels_per_slice"]))
+        self._otpu_lock = DeviceLock(self.devname) if dma else None
+        self._dma = _dma_lock(self.devname)
+        self.h2c = self.c2h = -1
+        try:
+            with (pci / "resource2").open("r+b", buffering=0) as bar:
+                self.regs = mmap.mmap(bar.fileno(), 4096, offset=pl["bar2_offset"])
+            self.words = memoryview(self.regs).cast("I")
+            if dma:
+                queues = list(pci.glob("qdma-pf/qdma*-MM-0"))
+                if len(queues) != 1:
+                    raise OSError(f"{pci.name}: expected one configured QDMA MM queue 0")
+                queue = Path("/dev") / queues[0].name
+                self.h2c = os.open(queue, os.O_RDWR)
+                self.c2h = os.open(queue, os.O_RDWR)
+        except BaseException:
+            self.close()
+            raise
+
+
 def present_devs() -> list[str]:
     """The XDMA devices of this host, by name order: "/dev/xdma0", ..."""
     return sorted(p[:-len("_user")] for p in glob.glob("/dev/xdma*_user"))
@@ -551,7 +602,8 @@ def default_dev(present=None, ident=None) -> str:
 
 def open_transport(dev: str | None = None, dma: bool = True, target: str | None = None):
     """The card's transport by name: an XDMA device's path, "/dev/xdmaN" (XdmaTransport: the
-    YPCB-00338, the BCU1525; any path, a test's too); cards in tensor parallel as
+    YPCB-00338, the BCU1525; any path, a test's too); Alveo V80 PF1 as "qdma:0000:41:00.1";
+    cards in tensor parallel as
     "/dev/xdma0+/dev/xdma1" (card 0 first: opentpu.host.cards.open_cards; target: the build
     they must hold, a variant by name, bcu1525-x2:st16: check_target); None: default_dev().
     dma=False: a monitor's (no DMA channel, no device lock)."""
@@ -559,9 +611,11 @@ def open_transport(dev: str | None = None, dma: bool = True, target: str | None 
     if "+" in dev:
         from .cards import open_cards
         return open_cards(dev.split("+"), dma=dma, target=target)
+    if dev.startswith("qdma:"):
+        return QdmaTransport(dev, dma=dma)
     if "/" in dev:
         return XdmaTransport(dev, dma=dma)
-    raise ValueError(f"no transport for {dev!r} (/dev/xdmaN or another path)")
+    raise ValueError(f"no transport for {dev!r} (expected a device path or qdma:<PCI BDF>)")
 
 
 def sim_sources(bcuwg: bool = False) -> tuple[str, list[Path]]:
@@ -1117,7 +1171,7 @@ class Board:
         """check: the card must answer as openTPU; calibrate: then calibrate its DDR3 if the
         bitstream wants the host to (LiteDRAM, CAPS bit27: memcal.ensure; once per
         configuration, as the STATUS calibration bits say)."""
-        self.t = transport or XdmaTransport()
+        self.t = transport or open_transport()
         self.lock = _lock(self.t) if lock else None
         self._info = None
         self._trace = None              # (depth, keep_first) of a started traced run
@@ -1284,7 +1338,7 @@ class Board:
         if d["regmap"] >= R.CFG_SINCE:
             d["cfg"] = R.cfg(self.t.reg_read_many(list(R.CFG_REGS)))
             if hasattr(self.t, "bases"):            # the DMA's channel addresses
-                self.t.bases = channel_map(d)
+                self.t.bases = tuple(getattr(self.t, "mem_base", 0) + off for off in channel_map(d))
             # the target it is a build of (check_target: the transport's want_target, a WG
             # variant by name, refused on another build)
             t = check_target(d, getattr(self.t, "want_target", None))

@@ -1,7 +1,8 @@
 # Targets: one design, many boards and chips
 
 openTPU builds for several targets from one source tree: the YPCB-00338 card in production, the
-BCU1525 (Virtex UltraScale+ VU9P, four DDR4 DIMMs: four targets, below), ASICs (NanGate45 with OpenROAD now), and
+BCU1525 (Virtex UltraScale+ VU9P, four DDR4 DIMMs: four targets, below), the
+[Alveo V80](v80.md) (platform 8, WG8, generic cells, 32 GiB HBM2e), ASICs (NanGate45 with OpenROAD now), and
 whatever comes next. A target is one file, `targets/<name>.toml`; everything that depends on it
 is derived from that file by `opentpu/target.py`. The design rationale is in
 `docs/superpowers/specs/2026-10-10-multi-target-design.md`.

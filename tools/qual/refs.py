@@ -65,6 +65,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import pickle
 import re
@@ -224,9 +225,15 @@ def _chat(tok, text: str) -> list:
     without a template gets the plain text."""
     if not tok.chat_template:
         return list(tok(text)["input_ids"])
+    from unittest.mock import patch
+    from transformers.utils import chat_template_utils
+
     msgs = [{"role": "user", "content": text}]
-    ids = tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False,
-                                  tokenize=True, strftime_now=lambda fmt: DATE.strftime(fmt))
+    # Transformers supplies strftime_now in its Jinja environment. Template kwargs are data.
+    with patch.object(chat_template_utils, "datetime", wraps=datetime.datetime) as clock:
+        clock.now.return_value = datetime.datetime.combine(DATE, datetime.time())
+        ids = tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False,
+                                      tokenize=True)
     return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
 
 
@@ -286,13 +293,14 @@ def token_by_token(eng) -> bool:
                                           and not s.mtp)
 
 
-def greedy(eng, ids, n: int, loop: bool = False) -> tuple[list, list]:
-    """n greedy tokens after the prompt, past EOS (no stop ids), and the digests of the logits
-    each was picked from: the prefill's last row's, then each step's; with loop (the decode
-    loop on the card, Engine.generate_card) only the prefill's (the loop's stay on the
-    device)."""
+def greedy(eng, ids, n: int, loop: bool = False, *, prefill_stats: list | None = None) -> tuple[list, list]:
+    """Greedy tokens past EOS and the logits digests. The card loop keeps its decode
+    logits on the device and returns only the prefill digest. When requested, save
+    the statistics through the end of the prompt."""
     import numpy as np
     lg = eng.prefill(ids, **({"chunk": 1} if token_by_token(eng) else {}))
+    if prefill_stats is not None:
+        prefill_stats.extend(eng.stats)
     toks, digs = [int(np.argmax(lg))], [digest(lg)]
     if loop:
         return toks + [int(t) for t in eng.generate_card(toks[0], n - 1, stop_ids=[])], digs
@@ -550,9 +558,8 @@ def compare(toks: list, digs: list, want, tok=None) -> str | None:
 
 
 def card(cfgf: Path, model, wf, hf, n, resident: bool, loop: bool = False,
-         prompt_runs: bool = False, long: bool = False, xl: bool = False) -> int:
-    import numpy as np
-
+         prompt_runs: bool = False, long: bool = False, xl: bool = False,
+         min_decode_tok_s: float | None = None) -> int:
     from opentpu.host.board import BoardBackend, open_transport
     from opentpu.llm.qwen3 import Engine
     resident = resident or loop or prompt_runs
@@ -590,13 +597,23 @@ def card(cfgf: Path, model, wf, hf, n, resident: bool, loop: bool = False,
         dev.backend.close()
         return 1
     t0 = time.time()
-    got, digs = greedy(dev, ids, n, loop)
+    pre = []
+    got, digs = greedy(dev, ids, n, loop, prefill_stats=pre)
     dt = time.time() - t0
-    pre = [s for s in dev.stats if "rows" in s]
-    pre_cyc = sum(s["cycles"] for s in pre) / max(1, sum(s["rows"] for s in pre))
-    one_ = [s["cycles"] for s in dev.stats if "rows" not in s]
-    if loop:                            # a run per bucket reached: cycles per token
-        one_ = [sum(one_) / max(1, len(got) - 1)] * (len(got) - 1)
+    pre_cyc = sum(s["cycles"] for s in pre) / max(1, len(ids))
+    runs = dev.stats[len(pre):]
+    cycles = sum(int(s["cycles"]) for s in runs)
+    steps = len(got) - 1                # the first output comes from prefill
+    khz = dev.backend.info["core_khz"]
+    rate = steps * khz * 1000 / cycles if cycles and khz and steps else None
+    decode = "no post-prefill decode steps"
+    if steps:
+        count = f"{steps} tokens on the card loop" if loop else f"{len(runs)} one-token runs"
+        decode = (f"{count} at positions {len(ids)} .. {len(ids) + steps - 1}, "
+                  f"{cycles / steps / 1e6:.2f} Mcycles/token")
+        if rate is not None:
+            decode += (f", {cycles} device cycles at {khz} kHz, "
+                       f"{rate:.2f} device tokens/s")
     dev._drain()
     dev.backend.close()
     why = wait_ref(kp)
@@ -608,10 +625,16 @@ def card(cfgf: Path, model, wf, hf, n, resident: bool, loop: bool = False,
           + (f"{bad}; " if bad else f"{len(got)} tokens and the logits of "
              f"{'the prefill' if loop else f'all {len(digs)}'} bit-exact; ")
           + f"{tok.decode(got[:12], skip_special_tokens=True)!r}...; prompt of {len(ids)} "
-          f"tokens in {len(pre)} runs, {pre_cyc / 1e6:.2f} Mcycles/token; {len(one_)} "
-          f"{'tokens on the card loop' if loop else 'one-token runs'} at positions "
-          f"{len(ids)} .. {len(ids) + n - 2}, {np.mean(one_) / 1e6:.2f} Mcycles/token; "
+          f"tokens in {len(pre)} runs, {pre_cyc / 1e6:.2f} Mcycles/token; {decode}; "
           f"{dt:.1f} s wall")
+    if min_decode_tok_s is not None:
+        reached = rate is not None and rate >= min_decode_tok_s
+        share = (f"{100 * rate / min_decode_tok_s:.2f}% of target" if rate is not None
+                 else "no measured rate")
+        print(f"  [{'PASS' if reached else 'FAIL'}] {label} decode target "
+              f"{min_decode_tok_s} device tokens/s, {share}")
+        if not reached:
+            return 1
     return 1 if bad else 0
 
 
@@ -626,10 +649,14 @@ def main():
     ap.add_argument("--ntok", type=int, default=NTOK)
     ap.add_argument("--resident", action="store_true")
     ap.add_argument("--card-loop", action="store_true")
+    ap.add_argument("--min-decode-tok-s", type=float, help="card: require this device decode rate after prefill")
     ap.add_argument("--prompt-runs", action="store_true")
     ap.add_argument("--long", action="store_true", help="the long prompt")
     ap.add_argument("--xl", action="store_true", help="the xl prompt")
     a = ap.parse_args()
+    if a.min_decode_tok_s is not None and (a.mode != "card" or
+            not math.isfinite(a.min_decode_tok_s) or a.min_decode_tok_s <= 0):
+        ap.error("--min-decode-tok-s requires card mode and a positive finite rate")
     cfgf = Path(a.cfg)
     if a.mode == "cfg":
         from opentpu.host.board import Board, device_config, open_transport
@@ -653,7 +680,8 @@ def main():
         return 0
     if a.mode == "one":
         return one(cfg, model, wf, hf, n, a.long, a.prompt_runs, a.xl)
-    return card(cfgf, model, wf, hf, n, a.resident, a.card_loop, a.prompt_runs, a.long, a.xl)
+    return card(cfgf, model, wf, hf, n, a.resident, a.card_loop, a.prompt_runs, a.long, a.xl,
+                a.min_decode_tok_s)
 
 
 if __name__ == "__main__":

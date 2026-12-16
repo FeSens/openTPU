@@ -146,7 +146,8 @@ module otpu_board #(
   parameter int IC_PF       = 2,       // ICACHE: the lines prefetched ahead (otpu_slice)
   parameter int AW          = 32,      // DRAM byte address bits (otpu_slice; otpu_seq AW)
   parameter int DRAM_LOG2   = 32,      // a slice's DRAM, 2^DRAM_LOG2 bytes (<= 2^AW; CFG_DRAM):
-  parameter int CH_LOG2     = DRAM_LOG2 - $clog2(NCH)  //   its NCH channels' 2^CH_LOG2 each
+  parameter int CH_LOG2     = DRAM_LOG2 - $clog2(NCH), // its NCH channels' 2^CH_LOG2 each
+  parameter bit HAS_TEMP    = 1'b1      // a valid PL temperature code is wired
 ) (
   input  logic         clk,
   input  logic         clk_f,          // TMEM_PMP 1: 2 x clk, rising with it (the MMCM's); else unused
@@ -384,7 +385,7 @@ module otpu_board #(
             coll_status, coll_xerr, x2_seq} = '0;
   end
   otpu_ctrl #(.NC(NC), .D(D), .MCOLS(MCOLS), .ACT_ROWS(ACT_ROWS), .LANES(LANES), .CORE_KHZ(CORE_KHZ), .BUILD_ID(BUILD_ID),
-              .CORE_KHZ1(CORE_KHZ1), .DDR_MTS(DDR_MTS), .TRACE_DEPTH(TRACE_DEPTH), .PQ_WIN(PQ_WIN), .HAS_TEMP(1'b1),
+              .CORE_KHZ1(CORE_KHZ1), .DDR_MTS(DDR_MTS), .TRACE_DEPTH(TRACE_DEPTH), .PQ_WIN(PQ_WIN), .HAS_TEMP(HAS_TEMP),
               .HAS_I2C(HAS_I2C), .CHASH(CHASH), .DSTEP(DSTEP), .HOSTCAL(HOSTCAL),
               .COLL_GATHER(COLL_GATHER), .HAS_BMC(HAS_BMC), .BHW(BHW), .OUTER(OUTER), .PAIR(WG == 1), .DSTEP2(DSTEP2 && DSTEP),
               .KT(KT && WG > 1),

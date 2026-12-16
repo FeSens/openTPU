@@ -55,6 +55,7 @@ import csv
 import datetime as _dt
 import glob
 import json
+import os
 import sys
 import textwrap
 import time
@@ -64,7 +65,7 @@ from . import bmc as B
 from . import gov as G
 from . import power as P
 from . import regs as R
-from .board import Board, counter_units, rates
+from .board import Board, counter_units, pci_device_path, rates
 from .runstate import devname, read_status
 
 VERSION = "0.4.2"
@@ -81,7 +82,7 @@ def find_devices() -> list[str]:
 def pcie_link(dev: str, which: str = "current") -> str | None:
     """'2.5 GT/s PCIe x8' from sysfs (the XDMA driver's class device), None if unknown; which
     "max": the device's own (the link it would train to in a slot that has it)."""
-    base = Path(f"/sys/class/xdma/{devname(dev)}_user/device")
+    base = pci_device_path(dev)
     try:
         sp = (base / f"{which}_link_speed").read_text().strip()
         wd = (base / f"{which}_link_width").read_text().strip()
@@ -129,7 +130,11 @@ def query(t, dev: str, interval: float = 0.2, prev: dict | None = None,
     st = read_status(devname(dev))
     d["process"] = st
     d["dram"] = st["dram"] if st and not st.get("stale") else None
-    d["power"] = _power(d, power_json)
+    if tg is not None and tg.platform.get("mem") == "hbm2e":
+        d["hbm"] = {"channels": i["cfg"]["channels"], "bytes": i["cfg"]["DRAM_BYTES"]}
+        d["power"] = _power(d, power_json) if power_json and Path(power_json) != POWER_JSON else None
+    else:
+        d["power"] = _power(d, power_json)
     bcu = None
     if (tg is not None and str(tg.platform.get("board", "")).startswith("bcu1525")) or \
             i["caps2"].get("bmc"):
@@ -439,7 +444,7 @@ def _gen(pcie: str | None) -> str:
 
 
 def bus_id(dev: str) -> str:
-    p = Path(f"/sys/class/xdma/{devname(dev)}_user/device")
+    p = pci_device_path(dev)
     return p.resolve().name if p.exists() else "n/a"
 
 
@@ -595,10 +600,13 @@ def table(devs: list[dict], history: dict | None = None) -> str:
                            f"Die {die_now(bc)[0]:.1f} °C"))
         else:
             temp = "n/a" if d["temp_c"] is None else f"{d['temp_c']:.0f} °C"
-            out.append(_kv("Link", _gen(d.get("pcie")),
-                           f"{ddr_name(bs.get('ddr_mts'))} ch0 {'ok' if c0 else 'FAIL'}  "
-                           f"ch1 {'ok' if c1 else 'FAIL'}",
-                           f"Temp {temp}"))
+            if "hbm" in d:
+                hbm = d["hbm"]
+                memory = f"HBM2e {hbm['bytes'] >> 30} GiB, {hbm['channels']} channels"
+            else:
+                memory = (f"{ddr_name(bs.get('ddr_mts'))} ch0 {'ok' if c0 else 'FAIL'}  "
+                           f"ch1 {'ok' if c1 else 'FAIL'}")
+            out.append(_kv("Link", _gen(d.get("pcie")), memory, f"Temp {temp}"))
         pw, ms = d.get("power"), d.get("measured") or {}
         if bc:                                  # (the power is bcu_rows' Power row)
             out += bcu_rows(d, hist)
@@ -878,7 +886,7 @@ def main(argv=None, open_transport=None) -> int:
                                  "link, temperature, power (measured or estimated), DRAM, "
                                  "utilization, "
                                  "process.")
-    ap.add_argument("--dev", action="append", help="XDMA device prefix, e.g. /dev/xdma0 "
+    ap.add_argument("--dev", action="append", help="board device, e.g. /dev/xdma0 or qdma:0000:41:00.1 "
                     "(repeatable; default: every /dev/xdma*_user)")
     ap.add_argument("-l", "--loop", type=float, metavar="SEC",
                     help="repeat every SEC seconds (utilization over each period)")
@@ -942,14 +950,14 @@ def main(argv=None, open_transport=None) -> int:
         open_transport = open_transport or (lambda dev: fk)
         devs = a.dev or ["/dev/fakebcu0"]
     else:
-        devs = a.dev or find_devices()
+        devs = a.dev or ([os.environ["OTPU_DEV"]] if os.environ.get("OTPU_DEV") else find_devices())
     if not devs:
         print("otpu-smi: no openTPU device (/dev/xdma*_user): is the XDMA driver loaded? "
               "(docs/host.md; --sim for the board model)", file=sys.stderr)
         return 1
     if open_transport is None:
-        from .board import XdmaTransport
-        open_transport = lambda dev: XdmaTransport(dev, dma=False)   # noqa: E731
+        from .board import open_transport as board_transport
+        open_transport = lambda dev: board_transport(dev, dma=False)   # noqa: E731
     try:
         return _loop(a, devs, open_transport, emit)
     except KeyboardInterrupt:

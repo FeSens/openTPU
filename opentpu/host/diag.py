@@ -46,7 +46,7 @@ from . import memtest as M
 from . import power as P
 from . import regs as R
 from .board import (CH_BYTES, Board, ConfigMismatch, SimTransport, XdmaTransport, config_summary,
-                    device_config)
+                    default_dev, device_config, pci_device_path, open_transport as board_transport)
 from .checks import (PROG_AT, masked_program, model_check, partial_writes, pattern_test,
                      run_demo, vops_program, waitw_host, waitw_timeout)
 from .opchecks import diag_image, op_checks
@@ -109,7 +109,7 @@ class Diag:
 def pcie_link(dev: str) -> tuple:
     """(speed, width, max speed, max width) of the card's link from sysfs, or None. The max is the
     card's own (its LnkCap: the bitstream's PCIE_GEN, 2.5 GT/s at Gen1 x8, 5.0 GT/s at Gen2 x8)."""
-    base = Path(f"/sys/class/xdma/{Path(dev).name}_user/device")
+    base = pci_device_path(dev)
     try:
         return tuple((base / f).read_text().strip() for f in
                      ("current_link_speed", "current_link_width", "max_link_speed",
@@ -127,6 +127,12 @@ def link_verdict(lk: tuple) -> tuple[bool, str]:
 
 
 def driver_state(dev: str) -> tuple[bool, str]:
+    if dev.startswith("qdma:"):
+        pci = pci_device_path(dev)
+        bound = (pci / "driver").resolve().name == "qdma-pf"
+        queues = list(pci.glob("qdma-pf/qdma*-MM-0"))
+        ready = len(queues) == 1 and (Path("/dev") / queues[0].name).exists()
+        return bound and ready, f"{pci.name} QDMA PF bound={bound}, MM queue 0 present={ready}"
     nodes = [f"{dev}_{n}" for n in ("user", "h2c_0", "c2h_0")]
     missing = [n for n in nodes if not os.path.exists(n)]
     try:
@@ -331,9 +337,10 @@ def run(a, t, dev: str, sim: bool) -> tuple[list[Row], list[str]]:
 
     # ---- platform
     print("platform", flush=True)
+    driver = "QDMA driver" if dev.startswith("qdma:") else "XDMA driver"
     if not isinstance(t, XdmaTransport):
         d.check("platform", "PCIe link", lambda: (SKIP, "not a PCIe device"))
-        d.check("platform", "XDMA driver", lambda: (SKIP, "not a PCIe device"))
+        d.check("platform", driver, lambda: (SKIP, "not a PCIe device"))
     else:
         def pcie():
             lk = pcie_link(dev)
@@ -341,7 +348,7 @@ def run(a, t, dev: str, sim: bool) -> tuple[list[Row], list[str]]:
                 return SKIP, "no sysfs link information (lspci -vv: LnkSta)"
             return link_verdict(lk)
         d.check("platform", "PCIe link", pcie)
-        d.check("platform", "XDMA driver", lambda: driver_state(dev))
+        d.check("platform", driver, lambda: driver_state(dev))
 
     def ident():
         v = t.reg_read(R.R_ID)
@@ -729,7 +736,7 @@ def soak(b, cfg, img, n: int) -> tuple:
 def main(argv=None, open_transport=None) -> int:
     ap = argparse.ArgumentParser(prog="otpu-diag", description=__doc__.split("\n")[0])
     ap.add_argument("--sim", action="store_true", help="the Verilator board model")
-    ap.add_argument("--dev", default="/dev/xdma0")
+    ap.add_argument("--dev", default=default_dev(), help="board device, e.g. qdma:0000:41:00.1")
     ap.add_argument("--mem", choices=["quick", "full"], default="quick",
                     help="full: also a march C- over every byte of every channel")
     ap.add_argument("--soak", type=int, default=0, metavar="N",
@@ -753,9 +760,10 @@ def main(argv=None, open_transport=None) -> int:
         elif a.sim:
             t = SimTransport(ch_bytes=1 << 22)
         else:
-            t = XdmaTransport(a.dev)
+            t = board_transport(a.dev)
     except OSError as e:
-        rows = [Row("platform", "XDMA driver", FAIL, driver_state(a.dev)[1]),
+        driver = "QDMA driver" if a.dev.startswith("qdma:") else "XDMA driver"
+        rows = [Row("platform", driver, FAIL, driver_state(a.dev)[1]),
                 Row("platform", "ID register", FAIL, f"cannot open {a.dev}: {e}")]
         for r in rows:
             print(f"  [{r.status}] {r.section:<8} {r.name:<44} {r.msg}")

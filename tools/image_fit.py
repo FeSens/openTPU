@@ -52,7 +52,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from opentpu import quant as Q                                          # noqa: E402
+from opentpu import quant as Q, target as T                             # noqa: E402
 from opentpu.compiler import gall_wg, k_scale_bytes                     # noqa: E402
 from opentpu.kernels import gather as GA                                # noqa: E402
 from opentpu.llm import model_dir                                       # noqa: E402
@@ -60,7 +60,7 @@ from opentpu.llm.qwen35 import ATTN, LIN, Spec                          # noqa: 
 from opentpu.llm import gptoss as GO                                    # noqa: E402
 
 MiB = 1 << 20
-PEAK = 76.8e9                   # the BCU1525's 4 DDR4-2400 DIMMs (the 86% measure's peak)
+BCU_PEAK_GBPS = 76.8            # the 86% reference for boards with no declared memory peak
 BLOCK = 256                     # the attention block: decode reads whole blocks of the cache
 
 
@@ -264,7 +264,7 @@ def gptoss_report(img, ctx: int) -> dict:
             "pool": (p["experts"], u["experts"], spec.layers * E)}
 
 
-def gptoss_text(r: dict) -> str:
+def gptoss_text(r: dict, peak_gbps: float = BCU_PEAK_GBPS) -> str:
     MB = 1e6
     lines = [f"GPT-OSS: formats {r['wformat']} {r['formats'] or '-'}, head {r['head']}, "
              f"router int8, the embedding table {r['embed']} (the image's), KV cap {r['cap']}",
@@ -291,8 +291,8 @@ def gptoss_text(r: dict) -> str:
     lines.append(f"| **total** | **{ta / MB:.1f}** | **{tb / MB:.1f}** | "
                  f"**{(ta - tb) / MB:.1f}** | **{100 * (ta - tb) / ta:.1f}** |")
     wa, wb = (sum(v[i] for v in r["written"].values()) for i in (0, 1))
-    bw = 0.86 * PEAK
-    lines += ["", f"It writes {wa / MB:.3f} MB ({wb / MB:.3f} useful). At 86% of {PEAK / 1e9:.1f} "
+    bw = 0.86 * peak_gbps * 1e9
+    lines += ["", f"It writes {wa / MB:.3f} MB ({wb / MB:.3f} useful). At 86% of {peak_gbps:.1f} "
               f"GB/s on the useful bytes ({bw / (tb + wb):.1f} tok/s) the DRAM moves "
               f"{(ta + wa) / (tb + wb) * bw / 1e9:.1f} GB/s, "
               f"{100 * (ta + wa) / (tb + wb) * 0.86:.1f}% of the peak."]
@@ -300,7 +300,6 @@ def gptoss_text(r: dict) -> str:
 
 
 def config(a):
-    from opentpu import target as T
     cfg = T.config(a.target) if a.target else T.config()
     kw = {k: v for k, v in (("S", a.S), ("MCOLS", a.mcols), ("ACT_BLOCKS", a.act_blocks),
                             ("DRAM_BYTES", a.dram), ("TMEM_WORDS", a.tmem),
@@ -341,7 +340,7 @@ def main(argv=None) -> int:
                        head_format=a.head_format, lookup=True)
         img.cfg = cfg
         r = gptoss_report(img, a.ctx if a.ctx is not None else a.cap - 1)
-        print(gptoss_text(r))
+        print(gptoss_text(r, T.load(a.target).platform.get("mem_peak_gbps", BCU_PEAK_GBPS)))
         if a.json:
             Path(a.json).write_text(json.dumps(r, indent=1))
         return 0 if r["nbytes"] <= cfg.DRAM_BYTES else 1

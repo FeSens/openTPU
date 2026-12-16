@@ -306,6 +306,25 @@ def test_waits_memo_is_exact_on_its_programs(tiny, wformat):
     assert n > 1000
 
 
+def test_fused_moe_reads_only_the_requested_expert(tmp_path):
+    from safetensors.torch import save_file
+
+    from opentpu.llm.qwen35 import _expert
+    prefix = "model.layers.0."
+    gate_up = torch.arange(36).reshape(3, 6, 2).bfloat16()
+    down = torch.arange(18).reshape(3, 2, 3).bfloat16()
+    gate_up[2, 0, 1] = float("nan")
+    save_file({prefix + "mlp.experts.gate_up_proj": gate_up,
+               prefix + "mlp.experts.down_proj": down}, str(tmp_path / "model.safetensors"))
+    weights = load_weights(tmp_path)
+    gate, up, proj = _expert(weights, prefix, 1)
+    np.testing.assert_array_equal(gate, gate_up[1, :3].float().numpy())
+    np.testing.assert_array_equal(up, gate_up[1, 3:].float().numpy())
+    np.testing.assert_array_equal(proj, down[1].float().numpy())
+    with pytest.raises(ValueError, match=r"gate_up_proj\[2\]"):
+        _expert(weights, prefix, 2)
+
+
 def test_weights_refuse_non_finite_values(tmp_path):
     """A checkpoint tensor with a NaN or an infinity is refused where the weight classes convert
     it (load_weights, LazyWeights, gemma4.Weights: whole tensors, one expert, PLE rows), naming

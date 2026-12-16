@@ -23,6 +23,8 @@ if {[llength $c2x_pb]} {
   set c2x_tf [get_property -quiet -min PERIOD $c2x_cf]
   if {[llength $c2x_cs] != 1 || [llength $c2x_cf] != 1 || abs($c2x_ts - 2.0 * $c2x_tf) > 0.001} {
     puts "CRITICAL WARNING: \[otpu_clk2x.tcl\] the pumped RAMs' clocks are '$c2x_cs' ($c2x_ts ns) and '$c2x_cf' ($c2x_tf ns), expected one each, the second at twice the first: their reads unconstrained"
+    namespace eval ::otpu {}
+    lappend ::otpu::fail "otpu_clk2x.tcl: pumped TMEM clocks '$c2x_cs' ($c2x_ts ns) and '$c2x_cf' ($c2x_tf ns)"
   } else {
     set c2x_rp [get_pins -quiet -of_objects $c2x_pb -filter {REF_PIN_NAME =~ ra[*] || REF_PIN_NAME =~ rb[*] || REF_PIN_NAME == rena || REF_PIN_NAME == renb}]
     set c2x_qp [get_pins -quiet -of_objects $c2x_pb -filter {REF_PIN_NAME =~ qa[*] || REF_PIN_NAME =~ qb[*]}]
@@ -31,6 +33,10 @@ if {[llength $c2x_pb]} {
     set_multicycle_path 2 -setup -start -from $c2x_cf -through $c2x_qp -to $c2x_cs
     set_multicycle_path 1 -hold -start -from $c2x_cf -through $c2x_qp -to $c2x_cs
     puts "otpu_clk2x.tcl: [llength $c2x_pb] pumped TMEM RAMs ([get_property NAME $c2x_cs] $c2x_ts ns, [get_property NAME $c2x_cf] $c2x_tf ns), [llength $c2x_rp] read-request pins, [llength $c2x_qp] word pins"
+    namespace eval ::otpu {}
+    if {[llength $c2x_rp] && [llength $c2x_qp]} {
+      set ::otpu::ok(otpu_clk2x_tmem) [llength $c2x_pb]
+    }
   }
 } else {
   puts "otpu_clk2x.tcl: no pumped TMEM RAMs (otpu_pump_bank)"

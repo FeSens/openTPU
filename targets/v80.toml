@@ -1,0 +1,87 @@
+# Alveo V80 PQ, one slice on both HBM2e stacks. Each native channel covers
+# four consecutive 1 GiB pseudo-channel windows in the AMR NoC address map.
+[target]
+name = "v80"
+kind = "fpga"
+platform_id = 8
+description = "Alveo V80 PQ: one WG8 slice, 32 GiB HBM2e through the Versal NoC, CPM QDMA"
+
+[arch]
+S = 1
+D = 128
+MCOLS = 8
+WG = 8
+ACT_BLOCKS = 128
+ACT_ROWS = 16
+TMEM_WORDS = 131072
+IMEM_WORDS = 32768
+AW = 36
+DRAM_BYTES = 34359738368
+LANES = 8
+PAIR = false
+DSTEP = true
+DSTEP2 = true
+STREAM = true
+SEQ_WC = true
+OUTER = false
+KT = true
+ST16 = "e6m9"
+
+[uarch]
+MXU_IMPL = 2
+MXU_CL = 16
+MXU_E = 8
+VPU_CL = 2
+ULANES = 8
+TMEM_IMPL = 3
+TMEM_NSB = 2
+TMEM_RPL = true
+TMEM_TDP = true
+TMEM_GST = true
+TMEM_PMP = 1                    # pumped at 2x on clk_f (300 MHz at 150 MHz core)
+RPB = 0
+WPB = 1
+WIN = 32
+FIFO_DEPTH = 2048
+MXU_FIFO_STYLE = "ultra"
+IMEM_STYLE = "block"
+MXU_QD = 4
+QUANT_R1 = true
+QUANT_PW = 2
+TRACE_DEPTH = 16384
+PQ_WIN = 1024
+CHASH = true
+NAT_APF = 8
+NAT_AD = 16
+NAT_RD = 16
+NAT_WPOST = true
+NAT_SWG = true
+NAT_FILL = false
+NAT_XPOST = true
+NAT_RHB = true
+NAT_XSTG = 2
+NAT_XSTG_P = 2
+SE_R = 2
+DMA_DEPTH = 512
+
+[tech]
+family = "generic"
+part = "xcv80-lsva4737-2MHP-e-S"
+vendor = "xilinx"
+
+[platform]
+board = "v80"
+core_mhz = 150.0
+tmem_mhz = 300.0                # 2x core clock for pumped TMEM (TMEM_PMP = 1)
+mem = "hbm2e"
+mem_ctrl = "noc"
+mem_peak_gbps = 820.0           # both HBM2e stacks, decimal GB/s
+channels_per_slice = 8
+channel_bytes = 4294967296
+beat_bytes = 128
+host = "pcie"
+pcie_gen = 5
+pcie_lanes = 8
+hbm_base = 0x4000000000
+bar2_offset = 0x40000
+axi_mhz = 300.0                 # eight 256-bit NoC masters, 76.8 GB/s aggregate
