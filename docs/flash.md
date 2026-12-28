@@ -243,3 +243,62 @@ worked on the card host's root port, a reboot into a slot may need a warm reboot
    model.
 5. The golden image, written once over JTAG: the qualified image with the controller and the
    jump. From then on, updates go over PCIe into slots 1 and 2.
+
+## Real-silicon measurements on YPCB-00338-1P1 (openXC7 / pure PCIe)
+
+Measurements collected on live **YPCB-00338-1P1** (`XC7K480T-2FFG1156I`, `IDCODE 0x03751093`)
+hardware (tracked in [#16](https://github.com/FeSens/openTPU/issues/16)), answering the open
+questions in the draft sections above. The original draft text is left intact for reference.
+
+### Confirmed flash part & CFI command sequence
+
+- **Read-ID (`0x0090` at word `0x0000000` / `0x0000001`):** manufacturer `0x0089`, device
+  `0x887E`, confirming the **Micron MT28GU512AAA (G18)** 64 MiB BPI x16 NOR flash (256 × 256 KiB
+  erase blocks, 512-word / 1 KiB program buffer).
+- **Block locking:** every block powers up locked; `0x0060` + `0x00D0` (unlock) is required
+  before `0x0020` + `0x00D0` (erase).
+- **Buffered programming:** Micron G18 setup command **`0x00E9`** (`chunk_len - 1`, up to
+  512 words within a 512-word-aligned region, followed by `0x00D0` confirm and `0x0070` SR.7
+  polling; single-word program is `0x0041`).
+
+### Settled `WBSTAR` addressing & byte-order catch for `otpu-flash`
+
+- **`WBSTAR` is word-addressed (`byte_offset >> 1`)**, confirmed on silicon both in the golden
+  image header and via runtime `ICAPE2` `IPROG` (matching FPGA `A00` wired to flash `A1`). For
+  example, an update slot at byte offset `0x0180_0000` uses `WBSTAR = 0x00C0_0000`.
+- **Uncompressed `xc7k480t` bitstream size:** `18,735,004` B (`9,367,502` BPI x16 words).
+- **BPI x16 byte order on silicon:** the FPGA loader takes **bit-reversed byte 0 from `D[15:8]`**
+  and **bit-reversed byte 1 from `D[7:0]`** (opposite to the prose note in the draft above).
+  Measured from a cold-booting image:
+  - Sync word bytes `AA 99 55 66` -> 16-bit flash words `0x5599`, `0xAA66`.
+  - Packet header bytes `30 02` (per-byte bit-reversed -> `0C 40`) -> `0x0C40`.
+  - For `otpu-flash`, either pack per-byte bit-reversed `.bit` bytes as **big-endian `>u2`**, or
+    unpack `.mcs` / `bpi_image.flash_order()` bytes as **little-endian `<u2`** before writing
+    `FLASH_DATA`.
+
+### Pure-PCIe programming, fallback & live `ICAPE2` `IPROG` timings
+
+- **Safety layout & write guard:** hardware address guard rejects mutating cycles below the
+  update-slot word base (`0x00C0_0000`) unless explicitly unlocked; golden image + XAPP1247
+  Barrier 1 (word `0x00BE_0000`) remain untouched during updates. Update images carry
+  `CTL0 = 0x00000101` (x2, `ConfigFallback=ENABLE`), watchdog `TIMER = 0x40280000`, `COR0 =
+  0x02003FE5`, and real hardware `CRC32C` (emitted with opt-in flags in
+  [`openXC7/prjxray#153`](https://github.com/openXC7/prjxray/pull/153)).
+- **Asynchronous bus margins at `133.333 MHz` (`7.5 ns`):** `37.5 ns` setup, `82.5 ns` `WE#`
+  low (`> 50 ns tWLWH`), `142.5 ns` read access (`> 110 ns tAVQV`), and `37.5 ns` recovery
+  with `0` read/verify errors.
+- **Measured pure-PCIe Gen2 x8 update time:** `217.86–221.36 s` (~3.6 min) for a full
+  `18,735,004`-byte (`9,367,502`-word) uncompressed bitstream (`72` × 256 KiB blocks erased,
+  `0x00E9` buffered writes, 100% readback verify, `LM73 = 42.75–44.00 °C`).
+- **Live zero-JTAG `ICAPE2` MultiBoot recovery:** writing `WBSTAR` followed by `CMD = IPROG`
+  (`0x0000000F`, per-byte bit-reversed) to `ICAPE2` (`ICAP_X0Y1`, `33.3 MHz`) reconfigured the
+  FPGA and recovered PCIe Gen2 x8 BAR0 access in **`3.51 s`** with zero JTAG and zero host
+  reboot across three distinct full SoC bitstreams:
+  - `opentpu_mxu_v1` socket (`CRC32C = 0x02C34F6A`)
+  - `vec_mac_512_v1` socket (`CRC32C = 0x4028B7FD`)
+  - `combo_3k_v2` 3-kernel concurrent socket (`vec_mac_512` + `stream_xform_256` +
+    `opentpu_mxu`, 96 DSP48E1, 95 RAMB36E1, `CRC32C = 0x8D912C72`, `3.197 GB/s` C2H, `0`
+    SEC/DED, `0` mismatches)
+- **Host link-state note:** after warm reconfiguration without a host reboot, the endpoint
+  `DevCtl` `MPS` resets to `128 B`; the host driver should restore PCIe Capability `0x68` in
+  addition to config header `0x00..0x3F`.
